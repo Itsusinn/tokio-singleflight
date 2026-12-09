@@ -222,7 +222,7 @@ fn last_caller_exit_races_with_a_new_registration() {
 			started.fetch_add(1, Ordering::Relaxed);
 			pending::<()>()
 		}));
-		let register = || assert!(poll_once(incoming.as_mut()).is_pending());
+		let mut register = || assert!(poll_once(incoming.as_mut()).is_pending());
 		if exit_first {
 			// Comparing the old key happens inside the loaded shard snapshot.
 			pause_at(&ON_KEY_COMPARE, register, || {
@@ -230,7 +230,14 @@ fn last_caller_exit_races_with_a_new_registration() {
 				assert!(group.is_empty());
 			});
 		} else {
-			pause_at(&ON_HASH, || drop(old), register);
+			register();
+			assert_eq!(
+				started.load(Ordering::Relaxed),
+				0,
+				"expected a waiting caller"
+			);
+			drop(old);
+			assert_eq!(group.len(), 1);
 		}
 
 		assert!(poll_once(incoming.as_mut()).is_pending());
