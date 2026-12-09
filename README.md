@@ -6,11 +6,11 @@ Coalesce overlapping asynchronous work by key in Tokio applications. For example
 
 ## Installation
 
-Add the Git dependency to your application's `Cargo.toml`. The example also uses Tokio's runtime, macros, and channels.
+Add these dependencies to your application's `Cargo.toml`. The example uses Tokio's runtime, macros, and channels.
 
 ```toml
 [dependencies]
-tokio-singleflight = { git = "https://github.com/Itsusinn/tokio-singleflight" }
+tokio-singleflight = "0.1"
 tokio = { version = "1", features = ["rt", "macros", "sync"] }
 ```
 

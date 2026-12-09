@@ -6,11 +6,11 @@
 
 ## 安装
 
-在项目的 `Cargo.toml` 中添加 Git 依赖。下方示例还用到了 Tokio 的运行时、宏和通道特性。
+在项目的 `Cargo.toml` 中添加以下依赖。下方示例用到了 Tokio 的运行时、宏和通道特性。
 
 ```toml
 [dependencies]
-tokio-singleflight = { git = "https://github.com/Itsusinn/tokio-singleflight" }
+tokio-singleflight = "0.1"
 tokio = { version = "1", features = ["rt", "macros", "sync"] }
 ```
 
