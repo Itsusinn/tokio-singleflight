@@ -132,6 +132,36 @@ fn stalled_cleanup_rechecks_the_generation_after_a_concurrent_replacement() {
 }
 
 #[test]
+fn registration_crossing_clear_joins_the_new_flight() {
+	let group = SingleFlight::new();
+	let (finish_old, old_result) = oneshot::channel();
+	let mut old = Box::pin(group.work(Key, || async { old_result.await.unwrap() }));
+	assert!(poll_once(old.as_mut()).is_pending());
+	let (finish_new, new_result) = oneshot::channel();
+	let mut replacement = Box::pin(group.work(Key, || async { new_result.await.unwrap() }));
+	let mut crossing = Box::pin(group.work(Key, || async { panic!("third initializer") }));
+
+	pause_at_hash(
+		|| assert!(poll_once(crossing.as_mut()).is_pending()),
+		|| {
+			group.clear();
+			assert!(poll_once(replacement.as_mut()).is_pending());
+			finish_old.send(1).unwrap();
+			assert_eq!(poll_once(old.as_mut()), Poll::Ready(Arc::new(1)));
+		},
+	);
+	finish_new.send(2).unwrap();
+	let Poll::Ready(result) = poll_once(replacement.as_mut()) else {
+		panic!("replacement did not complete")
+	};
+	let Poll::Ready(shared) = poll_once(crossing.as_mut()) else {
+		panic!("crossing caller did not complete")
+	};
+	assert!(Arc::ptr_eq(&result, &shared));
+	assert!(group.is_empty());
+}
+
+#[test]
 fn last_caller_exit_races_with_a_new_registration() {
 	for exit_first in [false, true] {
 		let group = SingleFlight::new();

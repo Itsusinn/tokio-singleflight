@@ -28,6 +28,7 @@
 use arc_swap::ArcSwap;
 use imbl::HashMap;
 use std::{
+	borrow::Borrow,
 	future::Future,
 	hash::{BuildHasher, Hash, RandomState},
 	sync::{Arc, Weak},
@@ -163,12 +164,15 @@ impl<K: Hash + Eq, V> Drop for Caller<K, V> {
 	}
 }
 
-fn join<K: Hash + Eq, V>(shard: &Arc<Shard<K, V>>, key: K) -> Arc<Flight<K, V>> {
+fn join<K: Hash + Eq, V>(
+	shard: &Arc<Shard<K, V>>,
+	key: impl Borrow<K> + Into<Arc<K>>,
+) -> Arc<Flight<K, V>> {
 	let mut snapshot = shard.load();
-	if let Some(active) = snapshot.get(&key).and_then(Weak::upgrade) {
+	if let Some(active) = snapshot.get(key.borrow()).and_then(Weak::upgrade) {
 		return active;
 	}
-	let key = Arc::new(key);
+	let key = key.into();
 	let flight = Arc::new_cyclic(|identity| Flight {
 		key: Arc::clone(&key),
 		shard: Arc::clone(shard),
@@ -189,6 +193,25 @@ fn join<K: Hash + Eq, V>(shard: &Arc<Shard<K, V>>, key: K) -> Arc<Flight<K, V>> 
 }
 
 impl<K: Hash + Eq, V> SingleFlight<K, V> {
+	fn register(&self, key: K) -> Arc<Flight<K, V>> {
+		let mut generation = self.active.load();
+		let mut flight = join(generation.shard(&key), key);
+		loop {
+			let current = self.active.load();
+			if Arc::ptr_eq(&current, &generation) {
+				return flight;
+			}
+			// clear() detached this provisional registration. Withdraw it just
+			// like a cancelled caller before trying the current generation.
+			let key = Arc::clone(&flight.key);
+			drop(Caller {
+				flight: Some(flight),
+			});
+			generation = current;
+			flight = join(generation.shard(key.as_ref()), key);
+		}
+	}
+
 	/// Detaches the current flight for this key and reports whether one existed.
 	/// A subsequent call may run concurrently with the detached flight.
 	pub fn forget(&self, key: &K) -> bool {
@@ -214,10 +237,7 @@ impl<K: Hash + Eq, V> SingleFlight<K, V> {
 		Fut: Future<Output = V>,
 	{
 		let mut caller = Caller { flight: None };
-		let flight = caller.flight.insert({
-			let generation = self.active.load();
-			join(generation.shard(&key), key)
-		});
+		let flight = caller.flight.insert(self.register(key));
 		Arc::clone(
 			flight
 				.result
