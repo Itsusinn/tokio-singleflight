@@ -13,29 +13,29 @@ const MEASURE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 enum Implementation {
-	Snapshot,
-	Mutex,
+	TokioSingleflight,
+	SingleflightAsync,
 }
 
 impl Implementation {
 	fn name(self) -> &'static str {
 		match self {
-			Self::Snapshot => "tokio-singleflight",
-			Self::Mutex => "singleflight-async",
+			Self::TokioSingleflight => "tokio-singleflight",
+			Self::SingleflightAsync => "singleflight-async",
 		}
 	}
 }
 
 enum Group {
-	Snapshot(tokio_singleflight::SingleFlight<u64, u64>),
-	Mutex(singleflight_async::SingleFlight<u64, u64>),
+	TokioSingleflight(tokio_singleflight::SingleFlight<u64, u64>),
+	SingleflightAsync(singleflight_async::SingleFlight<u64, u64>),
 }
 
 impl Group {
 	async fn work<F: Future<Output = u64>>(&self, key: u64, init: impl FnOnce() -> F) -> u64 {
 		match self {
-			Self::Snapshot(group) => *group.work(key, init).await,
-			Self::Mutex(group) => group.work(key, init).await,
+			Self::TokioSingleflight(group) => *group.work(key, init).await,
+			Self::SingleflightAsync(group) => group.work(key, init).await,
 		}
 	}
 }
@@ -53,8 +53,12 @@ async fn measure(
 	duration: Duration,
 ) -> (Vec<u64>, u64, Duration) {
 	let group = Arc::new(match implementation {
-		Implementation::Snapshot => Group::Snapshot(tokio_singleflight::SingleFlight::new()),
-		Implementation::Mutex => Group::Mutex(singleflight_async::SingleFlight::new()),
+		Implementation::TokioSingleflight => {
+			Group::TokioSingleflight(tokio_singleflight::SingleFlight::new())
+		}
+		Implementation::SingleflightAsync => {
+			Group::SingleflightAsync(singleflight_async::SingleFlight::new())
+		}
 	});
 	let ready = Arc::new(Barrier::new(concurrency + 1));
 	let (start_tx, start_rx) = watch::channel(None::<Instant>);
@@ -134,7 +138,10 @@ fn main() {
 				let case = (offset + round) % (CONCURRENCY.len() * 2);
 				let concurrency = CONCURRENCY[case / 2];
 				let hot = case.is_multiple_of(2);
-				let mut pair = [Implementation::Snapshot, Implementation::Mutex];
+				let mut pair = [
+					Implementation::TokioSingleflight,
+					Implementation::SingleflightAsync,
+				];
 				if (case + round) % 2 == 1 {
 					pair.reverse();
 				}

@@ -53,4 +53,4 @@ For example, a service may accept a write just before the caller times out waiti
 
 - **Shared results.** Callers in the same flight receive an `Arc<V>`. Use `Result<T, E>` as the value to share typed errors as well. After the flight completes, a later call for the same key runs fresh.
 - **Detaching flights.** `forget(&key)` detaches one flight and reports whether it existed. `clear()` detaches all flights. Existing callers can finish or take over their original flight while new callers start a separate one.
-- **Concurrency.** Registry updates are lock-free and may retry under contention. Keys implement `Hash + Eq`. Sharing a group across threads requires both the key and the result to be `Send + Sync`. Recursively awaiting the same key in the same flight deadlocks.
+- **Concurrency.** Each registry shard uses a `std::sync::Mutex`. Callers run initializers and await results outside the lock. A key's `Hash` and `Eq` implementations can run under the lock and must avoid calling back into the same group. Sharing a group across threads requires both the key and the result to be `Send + Sync`. Recursively awaiting the same key in the same flight deadlocks.

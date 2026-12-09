@@ -128,7 +128,7 @@ fn pause_at(
 }
 
 #[test]
-fn stalled_cleanup_rechecks_the_generation_after_a_concurrent_replacement() {
+fn stalled_cleanup_preserves_a_concurrent_replacement() {
 	let group = SingleFlight::new();
 	for clear in [false, true] {
 		let mut old = Box::pin(group.work(Key, pending::<()>));
@@ -157,37 +157,34 @@ fn stalled_cleanup_rechecks_the_generation_after_a_concurrent_replacement() {
 
 #[test]
 fn registration_crossing_clear_joins_the_new_flight() {
-	// Cross clear both before loading the shard and while reading a snapshot
-	// whose old flight will expire, forcing the insert CAS to retry.
-	for hook in [&ON_HASH, &ON_KEY_COMPARE] {
-		let group = SingleFlight::new();
-		let (finish_old, old_result) = oneshot::channel();
-		let mut old = Box::pin(group.work(Key, || async { old_result.await.unwrap() }));
-		assert!(poll_once(old.as_mut()).is_pending());
-		let (finish_new, new_result) = oneshot::channel();
-		let mut replacement = Box::pin(group.work(Key, || async { new_result.await.unwrap() }));
-		let mut crossing = Box::pin(group.work(Key, || async { panic!("third initializer") }));
+	let group = SingleFlight::new();
+	let (finish_old, old_result) = oneshot::channel();
+	let mut old = Box::pin(group.work(Key, || async { old_result.await.unwrap() }));
+	assert!(poll_once(old.as_mut()).is_pending());
+	let (finish_new, new_result) = oneshot::channel();
+	let mut replacement = Box::pin(group.work(Key, || async { new_result.await.unwrap() }));
+	let mut crossing = Box::pin(group.work(Key, || async { panic!("third initializer") }));
 
-		pause_at(
-			hook,
-			|| assert!(poll_once(crossing.as_mut()).is_pending()),
-			|| {
-				group.clear();
-				assert!(poll_once(replacement.as_mut()).is_pending());
-				finish_old.send(1).unwrap();
-				assert_eq!(poll_once(old.as_mut()), Poll::Ready(Arc::new(1)));
-			},
-		);
-		finish_new.send(2).unwrap();
-		let Poll::Ready(result) = poll_once(replacement.as_mut()) else {
-			panic!("replacement did not complete")
-		};
-		let Poll::Ready(shared) = poll_once(crossing.as_mut()) else {
-			panic!("crossing caller did not complete")
-		};
-		assert!(Arc::ptr_eq(&result, &shared));
-		assert!(group.is_empty());
-	}
+	// Pause before shard selection so clear and replacement can finish first.
+	pause_at(
+		&ON_HASH,
+		|| assert!(poll_once(crossing.as_mut()).is_pending()),
+		|| {
+			group.clear();
+			assert!(poll_once(replacement.as_mut()).is_pending());
+			finish_old.send(1).unwrap();
+			assert_eq!(poll_once(old.as_mut()), Poll::Ready(Arc::new(1)));
+		},
+	);
+	finish_new.send(2).unwrap();
+	let Poll::Ready(result) = poll_once(replacement.as_mut()) else {
+		panic!("replacement did not complete")
+	};
+	let Poll::Ready(shared) = poll_once(crossing.as_mut()) else {
+		panic!("crossing caller did not complete")
+	};
+	assert!(Arc::ptr_eq(&result, &shared));
+	assert!(group.is_empty());
 }
 
 #[test]
@@ -224,8 +221,7 @@ fn last_caller_exit_races_with_a_new_registration() {
 		}));
 		let mut register = || assert!(poll_once(incoming.as_mut()).is_pending());
 		if exit_first {
-			// Comparing the old key happens inside the loaded shard snapshot.
-			pause_at(&ON_KEY_COMPARE, register, || {
+			pause_at(&ON_HASH, register, || {
 				drop(old);
 				assert!(group.is_empty());
 			});
@@ -253,29 +249,43 @@ fn last_caller_exit_races_with_a_new_registration() {
 }
 
 #[tokio::test]
-async fn stale_registration_adopts_the_winner_of_the_shard_cas() {
+async fn callers_share_the_replacement_of_an_expired_entry() {
 	let group = SingleFlight::new();
 	let mut old = Box::pin(group.work(Key, pending::<usize>));
 	assert!(poll_once(old.as_mut()).is_pending());
-	let mut incoming = Box::pin(group.work(Key, || async {
-		panic!("lost the CAS but ran an initializer")
-	}));
+	let mut incoming = Box::pin(group.work(Key, || async { panic!("duplicate initializer") }));
 	let (finish, result) = oneshot::channel();
 	let mut replacement = Box::pin(group.work(Key, || async { result.await.unwrap() }));
 
 	pause_at(
-		&ON_KEY_COMPARE,
-		|| assert!(poll_once(incoming.as_mut()).is_pending()),
+		&ON_HASH,
+		|| drop(old),
 		|| {
-			drop(old);
-			assert!(group.is_empty());
+			// The weak entry is still present while its last caller is dropping.
+			assert_eq!(group.len(), 1);
 			assert!(poll_once(replacement.as_mut()).is_pending());
+			assert!(poll_once(incoming.as_mut()).is_pending());
 		},
 	);
-	// The first snapshot contained only the expired flight. The replacement
-	// can only be found by re-reading the shard after the failed insert.
 	finish.send(42).unwrap();
 	assert!(Arc::ptr_eq(&replacement.await, &incoming.await));
+	assert!(group.is_empty());
+}
+
+#[tokio::test]
+async fn panicking_key_comparison_leaves_the_flight_available() {
+	let group = SingleFlight::new();
+	let (finish, result) = oneshot::channel();
+	let mut leader = Box::pin(group.work(Key, || async { result.await.unwrap() }));
+	assert!(poll_once(leader.as_mut()).is_pending());
+
+	ON_KEY_COMPARE.set(Some(Box::new(|| panic!("key comparison"))));
+	assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| group.forget(&Key))).is_err());
+
+	let mut follower = Box::pin(group.work(Key, || async { panic!("lost leader") }));
+	assert!(poll_once(follower.as_mut()).is_pending());
+	finish.send(42).unwrap();
+	assert!(Arc::ptr_eq(&leader.await, &follower.await));
 	assert!(group.is_empty());
 }
 
