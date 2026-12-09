@@ -1,5 +1,7 @@
 # tokio-singleflight
 
+[简体中文](README.zh-CN.md)
+
 Coalesce overlapping asynchronous work by key in Tokio applications. For example, if several requests need the same user profile, one caller fetches it and the others share its result. Clone a `SingleFlight` group to use the same registry across tasks.
 
 ## Installation
