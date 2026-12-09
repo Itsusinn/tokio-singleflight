@@ -67,12 +67,23 @@ async fn a_key_that_is_send_but_not_sync_can_be_used_locally() {
 	assert!(group.is_empty());
 }
 
+type PauseHook = Cell<Option<Box<dyn FnOnce()>>>;
 thread_local! {
-	static ON_HASH: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+	static ON_HASH: PauseHook = const { Cell::new(None) };
+	static ON_KEY_COMPARE: PauseHook = const { Cell::new(None) };
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Eq)]
 struct Key;
+
+impl PartialEq for Key {
+	fn eq(&self, _: &Self) -> bool {
+		if let Some(pause) = ON_KEY_COMPARE.take() {
+			pause();
+		}
+		true
+	}
+}
 
 impl std::hash::Hash for Key {
 	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -83,15 +94,18 @@ impl std::hash::Hash for Key {
 	}
 }
 
-// Pause the first operation after it loads its snapshot, then let the second finish.
-fn pause_at_hash(first: impl FnOnce() + Send, second: impl FnOnce()) {
+fn pause_at(
+	hook: &'static std::thread::LocalKey<PauseHook>,
+	first: impl FnOnce() + Send,
+	second: impl FnOnce(),
+) {
 	use std::{sync::mpsc, thread};
 
 	thread::scope(|scope| {
 		let (paused, reached) = mpsc::channel();
 		let (resume, resumed) = mpsc::channel();
 		let worker = scope.spawn(move || {
-			ON_HASH.set(Some(Box::new(move || {
+			hook.set(Some(Box::new(move || {
 				paused.send(()).unwrap();
 				resumed.recv_timeout(Duration::from_secs(10)).unwrap();
 			})));
@@ -111,7 +125,8 @@ fn stalled_cleanup_rechecks_the_generation_after_a_concurrent_replacement() {
 		let mut old = Box::pin(group.work(Key, pending::<()>));
 		assert!(poll_once(old.as_mut()).is_pending());
 		let mut replacement = Box::pin(group.work(Key, pending::<()>));
-		pause_at_hash(
+		pause_at(
+			&ON_HASH,
 			|| drop(old),
 			|| {
 				if clear {
@@ -141,7 +156,8 @@ fn registration_crossing_clear_joins_the_new_flight() {
 	let mut replacement = Box::pin(group.work(Key, || async { new_result.await.unwrap() }));
 	let mut crossing = Box::pin(group.work(Key, || async { panic!("third initializer") }));
 
-	pause_at_hash(
+	pause_at(
+		&ON_HASH,
 		|| assert!(poll_once(crossing.as_mut()).is_pending()),
 		|| {
 			group.clear();
@@ -174,12 +190,13 @@ fn last_caller_exit_races_with_a_new_registration() {
 		}));
 		let register = || assert!(poll_once(incoming.as_mut()).is_pending());
 		if exit_first {
-			pause_at_hash(register, || {
+			// Comparing the old key happens inside the loaded shard snapshot.
+			pause_at(&ON_KEY_COMPARE, register, || {
 				drop(old);
 				assert!(group.is_empty());
 			});
 		} else {
-			pause_at_hash(|| drop(old), register);
+			pause_at(&ON_HASH, || drop(old), register);
 		}
 
 		assert!(poll_once(incoming.as_mut()).is_pending());
@@ -192,6 +209,33 @@ fn last_caller_exit_races_with_a_new_registration() {
 		drop(incoming);
 		assert!(group.is_empty());
 	}
+}
+
+#[tokio::test]
+async fn stale_registration_adopts_the_winner_of_the_shard_cas() {
+	let group = SingleFlight::new();
+	let mut old = Box::pin(group.work(Key, pending::<usize>));
+	assert!(poll_once(old.as_mut()).is_pending());
+	let mut incoming = Box::pin(group.work(Key, || async {
+		panic!("lost the CAS but ran an initializer")
+	}));
+	let (finish, result) = oneshot::channel();
+	let mut replacement = Box::pin(group.work(Key, || async { result.await.unwrap() }));
+
+	pause_at(
+		&ON_KEY_COMPARE,
+		|| assert!(poll_once(incoming.as_mut()).is_pending()),
+		|| {
+			drop(old);
+			assert!(group.is_empty());
+			assert!(poll_once(replacement.as_mut()).is_pending());
+		},
+	);
+	// The first snapshot contained only the expired flight. The replacement
+	// can only be found by re-reading the shard after the failed insert.
+	finish.send(42).unwrap();
+	assert!(Arc::ptr_eq(&replacement.await, &incoming.await));
+	assert!(group.is_empty());
 }
 
 #[tokio::test]
