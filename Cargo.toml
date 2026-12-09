@@ -1,0 +1,13 @@
+[package]
+name = "tokio-singleflight"
+version = "0.1.0"
+edition = "2024"
+description = "Coalesce concurrent async work by key with cancellation-safe handoff"
+
+[dependencies]
+arc-swap = "1"
+imbl = "7.0.2"
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -1,0 +1,331 @@
+use std::{
+	cell::Cell,
+	future::{Future, pending},
+	pin::Pin,
+	rc::Rc,
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
+	task::{Context, Poll, Waker},
+	time::Duration,
+};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_singleflight::SingleFlight;
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+	future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[tokio::test]
+async fn shares_typed_errors_and_starts_fresh_after_completion() {
+	#[derive(Debug, PartialEq)]
+	struct Failure(u8);
+
+	let group = SingleFlight::new();
+	let (release, resume) = oneshot::channel();
+	let mut leader = Box::pin(group.work("dns", || async {
+		resume.await.unwrap();
+		Err::<(), _>(Failure(1))
+	}));
+	let mut follower = Box::pin(group.work("dns", || async { panic!("duplicate work") }));
+	assert!(poll_once(leader.as_mut()).is_pending());
+	assert!(poll_once(follower.as_mut()).is_pending());
+	release.send(()).unwrap();
+	let first = leader.await;
+	assert!(group.is_empty());
+
+	// A follower can consume the old result even after a new call completes.
+	assert!(group.work("dns", || async { Ok(()) }).await.is_ok());
+	let second = follower.await;
+	assert_eq!(*first, Err(Failure(1)));
+	assert!(Arc::ptr_eq(&first, &second));
+}
+
+#[tokio::test]
+async fn cancellation_hands_off_and_dropped_followers_do_not_run() {
+	let group = SingleFlight::new();
+	let mut first = Box::pin(group.work(1, pending::<usize>));
+	let mut withdrawn = Box::pin(group.work(1, || async { panic!("withdrawn") }));
+	let mut next = Box::pin(group.work(1, || async { 17 }));
+	assert!(poll_once(first.as_mut()).is_pending());
+	assert!(poll_once(withdrawn.as_mut()).is_pending());
+	assert!(poll_once(next.as_mut()).is_pending());
+	drop(withdrawn);
+	drop(first);
+	assert_eq!(group.len(), 1);
+	assert_eq!(*next.await, 17);
+	assert!(group.is_empty());
+}
+
+#[tokio::test]
+async fn a_key_that_is_send_but_not_sync_can_be_used_locally() {
+	let key = std::marker::PhantomData::<Cell<()>>;
+	let group = SingleFlight::new();
+	let result = group.work(key, || async { 42 }).await;
+	assert_eq!(*result, 42);
+	assert!(group.is_empty());
+}
+
+thread_local! {
+	static ON_HASH: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+#[derive(Eq, PartialEq)]
+struct Key;
+
+impl std::hash::Hash for Key {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		if let Some(pause) = ON_HASH.take() {
+			pause();
+		}
+		state.write_u8(0);
+	}
+}
+
+// Pause the first operation after it loads its snapshot, then let the second finish.
+fn pause_at_hash(first: impl FnOnce() + Send, second: impl FnOnce()) {
+	use std::{sync::mpsc, thread};
+
+	thread::scope(|scope| {
+		let (paused, reached) = mpsc::channel();
+		let (resume, resumed) = mpsc::channel();
+		let worker = scope.spawn(move || {
+			ON_HASH.set(Some(Box::new(move || {
+				paused.send(()).unwrap();
+				resumed.recv_timeout(Duration::from_secs(10)).unwrap();
+			})));
+			first();
+		});
+		reached.recv_timeout(Duration::from_secs(10)).unwrap();
+		second();
+		resume.send(()).unwrap();
+		worker.join().unwrap();
+	});
+}
+
+#[test]
+fn stalled_cleanup_rechecks_the_generation_after_a_concurrent_replacement() {
+	let group = SingleFlight::new();
+	for clear in [false, true] {
+		let mut old = Box::pin(group.work(Key, pending::<()>));
+		assert!(poll_once(old.as_mut()).is_pending());
+		let mut replacement = Box::pin(group.work(Key, pending::<()>));
+		pause_at_hash(
+			|| drop(old),
+			|| {
+				if clear {
+					group.clear();
+				} else {
+					assert!(group.forget(&Key));
+				}
+				assert!(poll_once(replacement.as_mut()).is_pending());
+			},
+		);
+		let mut follower = Box::pin(group.work(Key, || async { panic!("replacement lost") }));
+		assert!(poll_once(follower.as_mut()).is_pending());
+		drop(follower);
+		assert_eq!(group.len(), 1);
+		drop(replacement);
+		assert!(group.is_empty());
+	}
+}
+
+#[test]
+fn last_caller_exit_races_with_a_new_registration() {
+	for exit_first in [false, true] {
+		let group = SingleFlight::new();
+		let mut old = Box::pin(group.work(Key, pending::<()>));
+		assert!(poll_once(old.as_mut()).is_pending());
+		let started = AtomicUsize::new(0);
+		let mut incoming = Box::pin(group.work(Key, || {
+			started.fetch_add(1, Ordering::Relaxed);
+			pending::<()>()
+		}));
+		let register = || assert!(poll_once(incoming.as_mut()).is_pending());
+		if exit_first {
+			pause_at_hash(register, || {
+				drop(old);
+				assert!(group.is_empty());
+			});
+		} else {
+			pause_at_hash(|| drop(old), register);
+		}
+
+		assert!(poll_once(incoming.as_mut()).is_pending());
+		assert_eq!(started.load(Ordering::Relaxed), 1);
+		assert_eq!(group.len(), 1);
+		let mut follower = Box::pin(group.work(Key, || async { panic!("incoming flight lost") }));
+		assert!(poll_once(follower.as_mut()).is_pending());
+		drop(follower);
+		assert_eq!(group.len(), 1);
+		drop(incoming);
+		assert!(group.is_empty());
+	}
+}
+
+#[tokio::test]
+async fn abandoned_unique_keys_are_removed() {
+	let group = SingleFlight::new();
+	for key in 0..128 {
+		let mut a = Box::pin(group.work(key, pending::<()>));
+		let mut b = Box::pin(group.work(key, pending::<()>));
+		assert!(poll_once(a.as_mut()).is_pending());
+		assert!(poll_once(b.as_mut()).is_pending());
+		drop(a);
+		drop(b);
+	}
+	assert!(group.is_empty());
+}
+
+#[tokio::test]
+async fn forget_isolates_old_waiters_and_replacements() {
+	let group = SingleFlight::new();
+	let mut leader = Box::pin(group.work(1, pending::<usize>));
+	let mut follower = Box::pin(group.work(1, || async { 10 }));
+	assert!(poll_once(leader.as_mut()).is_pending());
+	assert!(poll_once(follower.as_mut()).is_pending());
+	assert!(group.forget(&1));
+	assert!(!group.forget(&1));
+	let (release, resume) = oneshot::channel();
+	let mut replacement = Box::pin(group.work(1, || async { resume.await.unwrap() }));
+	assert!(poll_once(replacement.as_mut()).is_pending());
+	drop(leader);
+	assert_eq!(*follower.await, 10);
+	assert_eq!(group.len(), 1);
+	let mut late = Box::pin(group.work(1, || async { panic!("removed replacement") }));
+	assert!(poll_once(late.as_mut()).is_pending());
+	release.send(20).unwrap();
+	assert!(Arc::ptr_eq(&replacement.await, &late.await));
+	assert!(group.is_empty());
+}
+
+#[tokio::test]
+async fn clear_detaches_all_keys_including_borrowed_non_send_work() {
+	let local = Rc::new(Cell::new(0));
+	let group = SingleFlight::new();
+	let (release, resume) = oneshot::channel();
+	let mut old = Box::pin(group.work("a", || async {
+		resume.await.unwrap();
+		local.set(1);
+		&local
+	}));
+	let mut other = Box::pin(group.work("b", pending));
+	assert!(poll_once(old.as_mut()).is_pending());
+	assert!(poll_once(other.as_mut()).is_pending());
+	assert_eq!(group.len(), 2);
+	group.clear();
+	assert!(group.is_empty());
+	let mut new = Box::pin(group.work("a", pending));
+	assert!(poll_once(new.as_mut()).is_pending());
+	release.send(()).unwrap();
+	assert_eq!(old.await.get(), 1);
+	drop(other);
+	assert_eq!(group.len(), 1);
+	drop(new);
+	assert!(group.is_empty());
+}
+
+#[tokio::test]
+async fn a_panicking_initializer_releases_the_key() {
+	let group = SingleFlight::new();
+	let (started, entered) = oneshot::channel();
+	let (release, resume) = oneshot::channel();
+	let other = group.clone();
+	let task = tokio::spawn(async move {
+		other
+			.work(0, || async {
+				started.send(()).unwrap();
+				resume.await.unwrap();
+				panic!("initializer panic")
+			})
+			.await
+	});
+	entered.await.unwrap();
+	let mut follower = Box::pin(group.work(0, || async { 42 }));
+	assert!(poll_once(follower.as_mut()).is_pending());
+	release.send(()).unwrap();
+	assert!(task.await.unwrap_err().is_panic());
+	assert_eq!(*follower.await, 42);
+	assert!(group.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_after_clear_hands_off_only_within_the_old_registry() {
+	let group = SingleFlight::new();
+	let old_group = group.clone();
+	let (started, entered) = oneshot::channel();
+	let leader = tokio::spawn(async move {
+		old_group
+			.work("key", || async {
+				started.send(()).unwrap();
+				pending::<u32>().await
+			})
+			.await
+	});
+	entered.await.unwrap();
+	let mut old_follower = Box::pin(group.work("key", || async { 1 }));
+	assert!(poll_once(old_follower.as_mut()).is_pending());
+
+	group.clear();
+	let (release, resume) = oneshot::channel();
+	let mut replacement = Box::pin(group.work("key", || async { resume.await.unwrap() }));
+	assert!(poll_once(replacement.as_mut()).is_pending());
+	leader.abort();
+	assert!(leader.await.unwrap_err().is_cancelled());
+	assert_eq!(*old_follower.await, 1);
+	assert_eq!(group.len(), 1);
+
+	let mut new_follower = Box::pin(group.work("key", || async { panic!("lost replacement") }));
+	assert!(poll_once(new_follower.as_mut()).is_pending());
+	release.send(2).unwrap();
+	let result = replacement.await;
+	assert_eq!(*result, 2);
+	assert!(Arc::ptr_eq(&result, &new_follower.await));
+	assert!(group.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_callers_run_one_initializer_per_key() {
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let group = SingleFlight::new();
+		let calls = Arc::new(AtomicUsize::new(0));
+		let releases = Arc::new([Notify::new(), Notify::new()]);
+		let (joined, mut arrivals) = mpsc::unbounded_channel();
+		let mut tasks = Vec::new();
+		for i in 0..32 {
+			let (group, calls, releases, joined) = (
+				group.clone(),
+				calls.clone(),
+				releases.clone(),
+				joined.clone(),
+			);
+			tasks.push(tokio::spawn(async move {
+				let key = i % 2;
+				let mut work = Box::pin(group.work(key, || async {
+					calls.fetch_add(1, Ordering::Relaxed);
+					releases[key].notified().await;
+					key
+				}));
+				assert!(poll_once(work.as_mut()).is_pending());
+				joined.send(()).unwrap();
+				work.await
+			}));
+		}
+		for _ in 0..32 {
+			arrivals.recv().await.unwrap();
+		}
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+		assert_eq!(group.len(), 2);
+		for release in releases.iter() {
+			release.notify_one();
+		}
+		for (i, task) in tasks.into_iter().enumerate() {
+			assert_eq!(*task.await.unwrap(), i % 2);
+		}
+		assert_eq!(calls.load(Ordering::Relaxed), 2);
+		assert!(group.is_empty());
+	})
+	.await
+	.unwrap();
+}
