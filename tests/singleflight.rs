@@ -253,6 +253,55 @@ async fn abandoned_unique_keys_are_removed() {
 }
 
 #[test]
+fn size_reads_make_progress_while_keys_turn_over() {
+	use std::{
+		sync::{Barrier, atomic::AtomicBool, mpsc},
+		thread,
+	};
+
+	const WRITERS: usize = 4;
+	let group = SingleFlight::new();
+	let mut anchor = Box::pin(group.work(WRITERS, pending::<()>));
+	assert!(poll_once(anchor.as_mut()).is_pending());
+	let started = Barrier::new(WRITERS + 1);
+	let stop = AtomicBool::new(false);
+	thread::scope(|scope| {
+		for key in 0..WRITERS {
+			let (group, started, stop) = (&group, &started, &stop);
+			scope.spawn(move || {
+				let register = || {
+					let mut work = Box::pin(group.work(key, pending::<()>));
+					assert!(poll_once(work.as_mut()).is_pending());
+					work
+				};
+				let first = register();
+				started.wait();
+				drop(first);
+				while !stop.load(Ordering::Relaxed) {
+					drop(register());
+				}
+			});
+		}
+		started.wait();
+		let (done, finished) = mpsc::channel();
+		let group = &group;
+		scope.spawn(move || {
+			for _ in 0..256 {
+				assert!((1..=WRITERS + 1).contains(&group.len()));
+				assert!(!group.is_empty());
+			}
+			let _ = done.send(());
+		});
+		let result = finished.recv_timeout(Duration::from_secs(10));
+		stop.store(true, Ordering::Relaxed);
+		result.expect("size reads stalled under write traffic");
+	});
+	assert_eq!(group.len(), 1);
+	drop(anchor);
+	assert!(group.is_empty());
+}
+
+#[test]
 fn concurrent_final_drops_release_the_registered_key() {
 	let group = SingleFlight::new();
 	let key = Arc::new(42);

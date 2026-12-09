@@ -98,27 +98,26 @@ impl<K, V> SingleFlight<K, V> {
 		self.active.store(Arc::new(Table::new()));
 	}
 
-	/// Returns the number of keys currently available for callers to join.
+	/// Counts registered keys in one pass over the current generation's shards.
+	/// Each shard is read once. Concurrent changes across shards can make the
+	/// count approximate. With no concurrent changes the count is exact.
 	pub fn len(&self) -> usize {
-		loop {
-			let generation = self.active.load();
-			// Verify that all shard snapshots coexisted in this generation.
-			let captured = generation.shards.each_ref().map(|shard| shard.load_full());
-			if generation
-				.shards
-				.iter()
-				.zip(&captured)
-				.all(|(s, old)| Arc::ptr_eq(&s.load(), old))
-				&& Arc::ptr_eq(&generation, &self.active.load())
-			{
-				return captured.iter().map(|s| s.len()).sum();
-			}
-		}
+		self.active
+			.load()
+			.shards
+			.iter()
+			.map(|shard| shard.load().len())
+			.sum()
 	}
 
-	/// Returns whether the registry is empty.
+	/// Checks whether every shard in the current generation is observed empty.
+	/// As with [`Self::len`], concurrent changes can affect the observation.
 	pub fn is_empty(&self) -> bool {
-		self.len() == 0
+		self.active
+			.load()
+			.shards
+			.iter()
+			.all(|shard| shard.load().is_empty())
 	}
 }
 
