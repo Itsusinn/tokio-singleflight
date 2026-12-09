@@ -178,6 +178,27 @@ async fn abandoned_unique_keys_are_removed() {
 	assert!(group.is_empty());
 }
 
+#[test]
+fn concurrent_final_drops_release_the_registered_key() {
+	let group = SingleFlight::new();
+	let key = Arc::new(42);
+	let mut leader = Box::pin(group.work(key.clone(), pending::<()>));
+	let mut follower = Box::pin(group.work(key.clone(), pending::<()>));
+	assert!(poll_once(leader.as_mut()).is_pending());
+	assert!(poll_once(follower.as_mut()).is_pending());
+	let ready = std::sync::Barrier::new(2);
+	std::thread::scope(|scope| {
+		scope.spawn(|| {
+			ready.wait();
+			drop(leader);
+		});
+		ready.wait();
+		drop(follower);
+	});
+	assert!(group.is_empty());
+	assert_eq!(Arc::strong_count(&key), 1);
+}
+
 #[tokio::test]
 async fn forget_isolates_old_waiters_and_replacements() {
 	let group = SingleFlight::new();

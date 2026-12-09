@@ -41,9 +41,14 @@ async fn main() {
 }
 ```
 
+## Cancellation safety
+
+Write each initializer so it can be interrupted at a pending `.await` and safely retried from the beginning. `SingleFlight::work` runs the initializer in the caller. If that caller is cancelled or the initializer panics and unwinds, a remaining waiter can start its own initializer. Dropping a waiting caller withdraws only that caller. When all callers leave, the registry removes the flight.
+
+For example, a service may accept a write just before the caller times out waiting for the response. A waiter taking over can issue the same write again. If the service supports idempotency keys, generate one per logical write and reuse it in every caller's initializer so the service can deduplicate the attempts.
+
 ## Behavior
 
 - **Shared results.** Callers in the same flight receive an `Arc<V>`. Use `Result<T, E>` as the value to share typed errors as well. After the flight completes, a later call for the same key runs fresh.
-- **Cancellation.** Work runs in the caller that starts it. If that caller is cancelled or its initializer unwinds, a waiting caller can take over with its own closure. Side effects performed before cancellation may repeat. When all callers leave, the key is removed.
 - **Detaching flights.** `forget(&key)` detaches one flight and reports whether it existed. `clear()` detaches all flights. Existing callers can finish or take over their original flight while new callers start a separate one.
 - **Concurrency.** Registry updates are lock-free and may retry under contention. Keys implement `Hash + Eq`. Sharing a group across threads requires both the key and the result to be `Send + Sync`. Recursively awaiting the same key in the same flight deadlocks.

@@ -34,8 +34,7 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
-type Cell<V> = OnceCell<Arc<V>>;
-type Map<K, V> = HashMap<Arc<K>, Weak<Cell<V>>>;
+type Map<K, V> = HashMap<Arc<K>, Weak<Flight<K, V>>>;
 type Shard<K, V> = ArcSwap<Map<K, V>>;
 const SHARDS: usize = 32;
 
@@ -51,17 +50,17 @@ pub struct SingleFlight<K, V> {
 
 struct Table<K, V> {
 	hash: RandomState,
-	shards: [Shard<K, V>; SHARDS],
+	shards: [Arc<Shard<K, V>>; SHARDS],
 }
 
 impl<K, V> Table<K, V> {
 	fn new() -> Self {
 		Self {
 			hash: RandomState::new(),
-			shards: std::array::from_fn(|_| ArcSwap::from_pointee(Map::new())),
+			shards: std::array::from_fn(|_| Arc::new(ArcSwap::from_pointee(Map::new()))),
 		}
 	}
-	fn shard(&self, key: &K) -> &Shard<K, V>
+	fn shard(&self, key: &K) -> &Arc<Shard<K, V>>
 	where
 		K: Hash,
 	{
@@ -103,7 +102,7 @@ impl<K, V> SingleFlight<K, V> {
 		loop {
 			let generation = self.active.load();
 			// Verify that all shard snapshots coexisted in this generation.
-			let captured = generation.shards.each_ref().map(Shard::load_full);
+			let captured = generation.shards.each_ref().map(|shard| shard.load_full());
 			if generation
 				.shards
 				.iter()
@@ -122,7 +121,7 @@ impl<K, V> SingleFlight<K, V> {
 	}
 }
 
-fn unlink<K: Hash + Eq, V>(s: &Shard<K, V>, key: &K, flight: Option<&Weak<Cell<V>>>) -> bool {
+fn unlink<K: Hash + Eq, V>(s: &Shard<K, V>, key: &K, flight: Option<&Weak<Flight<K, V>>>) -> bool {
 	let mut snap = s.load();
 	loop {
 		let Some(current) = snap.get(key) else {
@@ -140,48 +139,51 @@ fn unlink<K: Hash + Eq, V>(s: &Shard<K, V>, key: &K, flight: Option<&Weak<Cell<V
 	}
 }
 
-struct Join<'a, K: Hash + Eq, V> {
-	// Rust drops the strong reference before Cleanup examines the weak count.
-	cell: Arc<Cell<V>>,
-	cleanup: Cleanup<'a, K, V>,
-}
-
-struct Cleanup<'a, K: Hash + Eq, V> {
-	shard: &'a Shard<K, V>,
+struct Flight<K, V> {
 	key: Arc<K>,
-	cell: Weak<Cell<V>>,
-	finished: bool,
+	shard: Arc<Shard<K, V>>,
+	// Remains comparable with the map entry even after the last strong drop.
+	identity: Weak<Self>,
+	result: OnceCell<Arc<V>>,
 }
 
-impl<K: Hash + Eq, V> Drop for Cleanup<'_, K, V> {
+// All published strong references pass through a caller guard. into_inner gives
+// exactly one concurrent final drop the metadata needed to remove an abandoned flight.
+struct Caller<K: Hash + Eq, V> {
+	flight: Option<Arc<Flight<K, V>>>,
+}
+
+impl<K: Hash + Eq, V> Drop for Caller<K, V> {
 	fn drop(&mut self) {
-		if !self.finished && self.cell.strong_count() == 0 {
-			unlink(self.shard, &*self.key, Some(&self.cell));
+		if let Some(flight) = self.flight.take().and_then(Arc::into_inner)
+			&& !flight.result.initialized()
+		{
+			unlink(&flight.shard, &flight.key, Some(&flight.identity));
 		}
 	}
 }
 
-fn existing<K: Hash + Eq, V>(snap: &Map<K, V>, key: &K) -> Option<(Arc<K>, Arc<Cell<V>>)> {
-	let (stored, w) = snap.get_key_value(key)?;
-	Some((stored.clone(), w.upgrade()?))
-}
-
-fn join<K: Hash + Eq, V>(s: &Shard<K, V>, key: K) -> (Arc<K>, Arc<Cell<V>>) {
-	let mut snap = s.load();
-	if let Some(pair) = existing(&snap, &key) {
-		return pair;
+fn join<K: Hash + Eq, V>(shard: &Arc<Shard<K, V>>, key: K) -> Arc<Flight<K, V>> {
+	let mut snapshot = shard.load();
+	if let Some(active) = snapshot.get(&key).and_then(Weak::upgrade) {
+		return active;
 	}
 	let key = Arc::new(key);
-	let cell = Arc::new(OnceCell::new());
+	let flight = Arc::new_cyclic(|identity| Flight {
+		key: Arc::clone(&key),
+		shard: Arc::clone(shard),
+		identity: identity.clone(),
+		result: OnceCell::new(),
+	});
 	loop {
-		let next = snap.update(key.clone(), Arc::downgrade(&cell));
-		let observed = s.compare_and_swap(&*snap, Arc::new(next));
-		if Arc::ptr_eq(&snap, &observed) {
-			return (key, cell);
+		let next = snapshot.update(Arc::clone(&key), flight.identity.clone());
+		let observed = shard.compare_and_swap(&*snapshot, Arc::new(next));
+		if Arc::ptr_eq(&snapshot, &observed) {
+			return flight;
 		}
-		snap = observed;
-		if let Some(pair) = existing(&snap, &key) {
-			return pair;
+		snapshot = observed;
+		if let Some(active) = snapshot.get(&key).and_then(Weak::upgrade) {
+			return active;
 		}
 	}
 }
@@ -197,39 +199,34 @@ impl<K: Hash + Eq, V> SingleFlight<K, V> {
 	/// joined the same flight. Use `V = Result<T, E>` to share failures as well.
 	///
 	/// Work runs in the caller that wins initialization and can borrow local
-	/// data. If that caller is cancelled or unwinds, a remaining caller can
-	/// run its own initializer. Side effects before cancellation may repeat.
-	/// Dropping a follower only withdraws that caller. After completion, a
-	/// later call starts fresh. Recursively awaiting the same key in the same
-	/// flight deadlocks.
+	/// data. After completion, a later call starts fresh. Recursively awaiting
+	/// the same key in the same flight deadlocks.
+	///
+	/// # Cancellation safety
+	///
+	/// The initializer must tolerate interruption at a pending `.await` and
+	/// be safe to retry from the beginning. If the active caller is cancelled
+	/// or its initializer unwinds, a remaining waiter can run its own closure
+	/// and repeat earlier side effects. Dropping a waiter only withdraws it.
 	pub async fn work<F, Fut>(&self, key: K, init: F) -> Arc<V>
 	where
 		F: FnOnce() -> Fut,
 		Fut: Future<Output = V>,
 	{
-		let generation = self.active.load_full();
-		let shard = generation.shard(&key);
-		let (key, cell) = join(shard, key);
-		let weak = Arc::downgrade(&cell);
-		let mut caller = Join {
-			cell,
-			cleanup: Cleanup {
-				shard,
-				key,
-				cell: weak,
-				finished: false,
-			},
-		};
-		let result = caller
-			.cell
-			.get_or_init(|| async {
-				let v = Arc::new(init().await);
-				unlink(shard, &*caller.cleanup.key, Some(&caller.cleanup.cell));
-				v
-			})
-			.await
-			.clone();
-		caller.cleanup.finished = true;
-		result
+		let mut caller = Caller { flight: None };
+		let flight = caller.flight.insert({
+			let generation = self.active.load();
+			join(generation.shard(&key), key)
+		});
+		Arc::clone(
+			flight
+				.result
+				.get_or_init(|| async {
+					let result = Arc::new(init().await);
+					unlink(&flight.shard, &flight.key, Some(&flight.identity));
+					result
+				})
+				.await,
+		)
 	}
 }
