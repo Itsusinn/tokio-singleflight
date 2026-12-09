@@ -6,12 +6,12 @@
 
 ## 安装
 
-在项目的 `Cargo.toml` 中添加以下依赖。下方示例用到了 Tokio 的运行时、宏和通道特性。
+需要 Rust 1.88 或更高版本。在项目的 `Cargo.toml` 中添加以下依赖。下方示例用到了 Tokio 的运行时、宏和通道特性。
 
 ```toml
 [dependencies]
 tokio-singleflight = "0.1"
-tokio = { version = "1", features = ["rt", "macros", "sync"] }
+tokio = { version = "1.5", features = ["rt", "macros", "sync"] }
 ```
 
 ## 用法
@@ -26,18 +26,21 @@ use tokio_singleflight::SingleFlight;
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let group = SingleFlight::new();
+    let (started, wait_for_start) = oneshot::channel();
     let (release, resume) = oneshot::channel();
 
     let first = group.work("user:42", || async {
+        started.send(()).unwrap();
         resume.await.unwrap();
         "Alice"
     });
     let second = async {
+        wait_for_start.await.unwrap();
         release.send(()).unwrap();
         group.work("user:42", || async { "another lookup" }).await
     };
 
-    let (a, b) = tokio::join!(biased; first, second);
+    let (a, b) = tokio::join!(first, second);
     assert_eq!(*a, "Alice");
     assert!(Arc::ptr_eq(&a, &b));
 }

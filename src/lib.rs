@@ -151,11 +151,12 @@ impl<K: Hash + Eq, V> Drop for Caller<'_, K, V> {
 	}
 }
 
-impl<K: Hash + Eq, V> SingleFlight<K, V> {
-	fn register(&self, key: K) -> Arc<Flight<K, V>> {
-		let mut shard = lock(self.active.shard(&key));
+impl<K: Hash + Eq, V> Caller<'_, K, V> {
+	fn register(&mut self, key: K) -> &Flight<K, V> {
+		let mut shard = lock(self.group.active.shard(&key));
 		if let Some(active) = shard.get(&key).and_then(Weak::upgrade) {
-			return active;
+			// Guard the joined flight before the redundant key's destructor runs.
+			return self.flight.insert(active);
 		}
 		let key = Arc::new(key);
 		let flight = Arc::new_cyclic(|identity| Flight {
@@ -164,17 +165,18 @@ impl<K: Hash + Eq, V> SingleFlight<K, V> {
 			result: OnceCell::new(),
 		});
 		shard.insert(key, flight.identity.clone());
-		flight
+		self.flight.insert(flight)
 	}
+}
 
+impl<K: Hash + Eq, V> SingleFlight<K, V> {
 	fn unlink(&self, flight: &Flight<K, V>) {
-		use std::collections::hash_map::Entry;
-
 		let mut shard = lock(self.active.shard(&flight.key));
-		if let Entry::Occupied(entry) = shard.entry(Arc::clone(&flight.key))
-			&& Weak::ptr_eq(entry.get(), &flight.identity)
+		if shard
+			.get(&flight.key)
+			.is_some_and(|registered| Weak::ptr_eq(registered, &flight.identity))
 		{
-			let detached = entry.remove_entry();
+			let detached = shard.remove_entry(&flight.key);
 			drop(shard);
 			drop(detached);
 		}
@@ -209,7 +211,7 @@ impl<K: Hash + Eq, V> SingleFlight<K, V> {
 			group: self,
 			flight: None,
 		};
-		let flight = caller.flight.insert(self.register(key));
+		let flight = caller.register(key);
 		Arc::clone(
 			flight
 				.result

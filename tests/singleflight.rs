@@ -128,6 +128,36 @@ fn pause_at(
 }
 
 #[test]
+fn detached_cleanup_does_not_rehash_other_keys() {
+	#[derive(PartialEq, Eq)]
+	struct CollidingKey(u8);
+	static OTHER_HASHES: AtomicUsize = AtomicUsize::new(0);
+	impl std::hash::Hash for CollidingKey {
+		fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+			if self.0 != 0 {
+				OTHER_HASHES.fetch_add(1, Ordering::Relaxed);
+			}
+			state.write_u8(0);
+		}
+	}
+
+	let group = SingleFlight::new();
+	let mut old = Box::pin(group.work(CollidingKey(0), pending::<()>));
+	assert!(poll_once(old.as_mut()).is_pending());
+	group.clear();
+	// Fill the first bucket allocation of the same shard.
+	let _active = [1, 2, 3].map(|id| {
+		let mut work = Box::pin(group.work(CollidingKey(id), pending::<()>));
+		assert!(poll_once(work.as_mut()).is_pending());
+		work
+	});
+	OTHER_HASHES.store(0, Ordering::Relaxed);
+	drop(old);
+	assert_eq!(OTHER_HASHES.load(Ordering::Relaxed), 0);
+	assert_eq!(group.len(), 3);
+}
+
+#[test]
 fn stalled_cleanup_preserves_a_concurrent_replacement() {
 	let group = SingleFlight::new();
 	for clear in [false, true] {
@@ -205,6 +235,27 @@ fn forget_then_clear_does_not_register_a_joined_caller_again() {
 		},
 	);
 	assert!(!group.forget(&Key), "the detached caller registered again");
+	assert!(group.is_empty());
+}
+
+#[test]
+fn panicking_lookup_key_drop_releases_the_joined_flight() {
+	let group = SingleFlight::new();
+	let leader_group = group.clone();
+	let mut leader = Box::pin(async move { leader_group.work(Key, pending::<()>).await });
+	assert!(poll_once(leader.as_mut()).is_pending());
+
+	// The joining caller becomes the last owner while dropping its lookup key.
+	ON_KEY_DROP.set(Some(Box::new(move || {
+		drop(leader);
+		panic!("lookup key drop");
+	})));
+	let mut follower = Box::pin(group.work(Key, pending::<()>));
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		poll_once(follower.as_mut())
+	}));
+	assert!(result.is_err());
+	drop(follower);
 	assert!(group.is_empty());
 }
 

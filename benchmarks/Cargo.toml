@@ -2,11 +2,12 @@
 name = "singleflight-comparison"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 publish = false
 default-run = "singleflight-comparison"
 
 [dependencies]
 singleflight-async = "=0.2.0"
 tokio-singleflight = { path = ".." }
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1.5", features = ["rt-multi-thread", "sync"] }
 tokio-singleflight-unsharded = { path = "unsharded" }

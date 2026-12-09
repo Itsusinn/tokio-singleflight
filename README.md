@@ -6,12 +6,12 @@ Coalesce overlapping asynchronous work by key in Tokio applications. For example
 
 ## Installation
 
-Add these dependencies to your application's `Cargo.toml`. The example uses Tokio's runtime, macros, and channels.
+With Rust 1.88 or later, add these dependencies to your application's `Cargo.toml`. The example uses Tokio's runtime, macros, and channels.
 
 ```toml
 [dependencies]
 tokio-singleflight = "0.1"
-tokio = { version = "1", features = ["rt", "macros", "sync"] }
+tokio = { version = "1.5", features = ["rt", "macros", "sync"] }
 ```
 
 ## Usage
@@ -26,18 +26,21 @@ use tokio_singleflight::SingleFlight;
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let group = SingleFlight::new();
+    let (started, wait_for_start) = oneshot::channel();
     let (release, resume) = oneshot::channel();
 
     let first = group.work("user:42", || async {
+        started.send(()).unwrap();
         resume.await.unwrap();
         "Alice"
     });
     let second = async {
+        wait_for_start.await.unwrap();
         release.send(()).unwrap();
         group.work("user:42", || async { "another lookup" }).await
     };
 
-    let (a, b) = tokio::join!(biased; first, second);
+    let (a, b) = tokio::join!(first, second);
     assert_eq!(*a, "Alice");
     assert!(Arc::ptr_eq(&a, &b));
 }
