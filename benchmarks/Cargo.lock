@@ -90,6 +90,7 @@ dependencies = [
  "singleflight-async",
  "tokio",
  "tokio-singleflight",
+ "tokio-singleflight-unsharded",
 ]
 
 [[package]]
@@ -111,6 +112,13 @@ dependencies = [
 [[package]]
 name = "tokio-singleflight"
 version = "0.1.1"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "tokio-singleflight-unsharded"
+version = "0.1.0"
 dependencies = [
  "tokio",
 ]

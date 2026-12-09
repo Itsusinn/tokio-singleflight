@@ -13,6 +13,7 @@ const MEASURE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 enum Implementation {
+	Unsharded,
 	TokioSingleflight,
 	SingleflightAsync,
 }
@@ -20,13 +21,15 @@ enum Implementation {
 impl Implementation {
 	fn name(self) -> &'static str {
 		match self {
-			Self::TokioSingleflight => "tokio-singleflight",
+			Self::Unsharded => "one-mutex",
+			Self::TokioSingleflight => "32-shards",
 			Self::SingleflightAsync => "singleflight-async",
 		}
 	}
 }
 
 enum Group {
+	Unsharded(tokio_singleflight_unsharded::SingleFlight<u64, u64>),
 	TokioSingleflight(tokio_singleflight::SingleFlight<u64, u64>),
 	SingleflightAsync(singleflight_async::SingleFlight<u64, u64>),
 }
@@ -34,6 +37,7 @@ enum Group {
 impl Group {
 	async fn work<F: Future<Output = u64>>(&self, key: u64, init: impl FnOnce() -> F) -> u64 {
 		match self {
+			Self::Unsharded(group) => *group.work(key, init).await,
 			Self::TokioSingleflight(group) => *group.work(key, init).await,
 			Self::SingleflightAsync(group) => group.work(key, init).await,
 		}
@@ -53,6 +57,9 @@ async fn measure(
 	duration: Duration,
 ) -> (Vec<u64>, u64, Duration) {
 	let group = Arc::new(match implementation {
+		Implementation::Unsharded => {
+			Group::Unsharded(tokio_singleflight_unsharded::SingleFlight::new())
+		}
 		Implementation::TokioSingleflight => {
 			Group::TokioSingleflight(tokio_singleflight::SingleFlight::new())
 		}
@@ -128,7 +135,7 @@ fn main() {
 	);
 	runtime.block_on(async {
 		for round in 0..=ROUNDS {
-			// Preheat every configuration, rotate case order, and balance AB/BA within each pair.
+			// Preheat every configuration, then rotate cases and cover all six implementation orders.
 			let duration = if round == 0 {
 				Duration::from_millis(350)
 			} else {
@@ -138,14 +145,17 @@ fn main() {
 				let case = (offset + round) % (CONCURRENCY.len() * 2);
 				let concurrency = CONCURRENCY[case / 2];
 				let hot = case.is_multiple_of(2);
-				let mut pair = [
+				let mut order = [
 					Implementation::TokioSingleflight,
+					Implementation::Unsharded,
 					Implementation::SingleflightAsync,
 				];
-				if (case + round) % 2 == 1 {
-					pair.reverse();
+				let order_id = (round + case) % 6;
+				order.rotate_left(order_id % 3);
+				if order_id >= 3 {
+					order.reverse();
 				}
-				for implementation in pair {
+				for implementation in order {
 					let (mut samples, executions, elapsed) =
 						measure(implementation, hot, concurrency, duration).await;
 					if round == 0 {
