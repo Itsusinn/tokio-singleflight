@@ -10,7 +10,7 @@ With Rust 1.88 or later, add these dependencies to your application's `Cargo.tom
 
 ```toml
 [dependencies]
-tokio-singleflight = "0.1"
+tokio-singleflight = "0.2"
 tokio = { version = "1.5", features = ["rt", "macros", "sync"] }
 ```
 

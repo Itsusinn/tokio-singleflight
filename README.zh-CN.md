@@ -10,7 +10,7 @@
 
 ```toml
 [dependencies]
-tokio-singleflight = "0.1"
+tokio-singleflight = "0.2"
 tokio = { version = "1.5", features = ["rt", "macros", "sync"] }
 ```
 
