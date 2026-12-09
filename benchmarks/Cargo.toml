@@ -1,0 +1,10 @@
+[package]
+name = "singleflight-comparison"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+singleflight-async = "=0.2.0"
+tokio-singleflight = { path = ".." }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

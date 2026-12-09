@@ -25,11 +25,19 @@
 //! # }
 //! ```
 #![forbid(unsafe_code)]
-
-use arc_swap::{ArcSwap, Guard};
+use arc_swap::ArcSwap;
 use imbl::HashMap;
-use std::{future::Future, hash::Hash, sync::Arc};
+use std::{
+	future::Future,
+	hash::{BuildHasher, Hash, RandomState},
+	sync::{Arc, Weak},
+};
 use tokio::sync::OnceCell;
+
+type Cell<V> = OnceCell<Arc<V>>;
+type Map<K, V> = HashMap<Arc<K>, Weak<Cell<V>>>;
+type Shard<K, V> = ArcSwap<Map<K, V>>;
+const SHARDS: usize = 32;
 
 /// A group of in-flight computations. Cloning a group shares its registry.
 ///
@@ -38,81 +46,151 @@ use tokio::sync::OnceCell;
 /// threads requires both the key and the result to be `Send + Sync`.
 /// Single-threaded callers can use local types.
 pub struct SingleFlight<K, V> {
-	registry: Arc<ArcSwap<Registry<K, V>>>,
+	active: Arc<ArcSwap<Table<K, V>>>,
 }
 
-type Registry<K, V> = HashMap<Arc<K>, Entry<V>>;
-
-struct Entry<V> {
-	cell: Arc<OnceCell<Arc<V>>>,
-	callers: usize,
+struct Table<K, V> {
+	hash: RandomState,
+	shards: [Shard<K, V>; SHARDS],
 }
 
-impl<V> Clone for Entry<V> {
-	fn clone(&self) -> Self {
+impl<K, V> Table<K, V> {
+	fn new() -> Self {
 		Self {
-			cell: Arc::clone(&self.cell),
-			callers: self.callers,
+			hash: RandomState::new(),
+			shards: std::array::from_fn(|_| ArcSwap::from_pointee(Map::new())),
 		}
+	}
+	fn shard(&self, key: &K) -> &Shard<K, V>
+	where
+		K: Hash,
+	{
+		let index = self.hash.hash_one(key) as usize % SHARDS;
+		&self.shards[index]
 	}
 }
 
-// Each registered future owns a guard, including followers that never run their
-// initializer. Dropping the final future also cleans up an unfinished flight.
-struct Registration<'a, K: Eq + Hash, V> {
-	group: &'a SingleFlight<K, V>,
-	key: Arc<K>,
-	cell: Arc<OnceCell<Arc<V>>>,
+impl<K, V> Default for SingleFlight<K, V> {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl<K, V> Clone for SingleFlight<K, V> {
+	fn clone(&self) -> Self {
+		Self {
+			active: self.active.clone(),
+		}
+	}
 }
 
 impl<K, V> SingleFlight<K, V> {
 	/// Creates an empty group.
 	pub fn new() -> Self {
 		Self {
-			registry: Arc::new(ArcSwap::from_pointee(Registry::new())),
+			active: Arc::new(ArcSwap::from_pointee(Table::new())),
 		}
+	}
+
+	/// Detaches all registered flights in one operation. Existing callers can
+	/// finish or take over their original computation.
+	pub fn clear(&self) {
+		self.active.store(Arc::new(Table::new()));
 	}
 
 	/// Returns the number of keys currently available for callers to join.
 	pub fn len(&self) -> usize {
-		self.registry.load().len()
+		loop {
+			let generation = self.active.load();
+			// Verify that all shard snapshots coexisted in this generation.
+			let captured = generation.shards.each_ref().map(Shard::load_full);
+			if generation
+				.shards
+				.iter()
+				.zip(&captured)
+				.all(|(s, old)| Arc::ptr_eq(&s.load(), old))
+				&& Arc::ptr_eq(&generation, &self.active.load())
+			{
+				return captured.iter().map(|s| s.len()).sum();
+			}
+		}
 	}
 
 	/// Returns whether the registry is empty.
 	pub fn is_empty(&self) -> bool {
 		self.len() == 0
 	}
+}
 
-	/// Detaches all registered flights in one operation. Existing callers can
-	/// finish or take over their original computation.
-	pub fn clear(&self) {
-		self.registry.store(Arc::new(Registry::new()));
+fn unlink<K: Hash + Eq, V>(s: &Shard<K, V>, key: &K, flight: Option<&Weak<Cell<V>>>) -> bool {
+	let mut snap = s.load();
+	loop {
+		let Some(current) = snap.get(key) else {
+			return false;
+		};
+		if flight.is_some_and(|w| !Weak::ptr_eq(w, current)) {
+			return false;
+		}
+		let next = Arc::new(snap.without(key));
+		let observed = s.compare_and_swap(&*snap, next);
+		if Arc::ptr_eq(&snap, &observed) {
+			return true;
+		}
+		snap = observed;
 	}
 }
 
-impl<K: Eq + Hash, V> SingleFlight<K, V> {
-	// The edit can be replayed. Only return the result of the winning snapshot.
-	// None means the operation finished by inspecting the snapshot alone.
-	fn update<R>(&self, edit: impl Fn(&Registry<K, V>) -> (Option<Registry<K, V>>, R)) -> R {
-		let mut current = self.registry.load_full();
-		loop {
-			let (next, result) = edit(&current);
-			let Some(next) = next else { return result };
-			let observed = self.registry.compare_and_swap(&current, Arc::new(next));
-			if Arc::ptr_eq(&current, &observed) {
-				return result;
-			}
-			current = Guard::into_inner(observed);
+struct Join<'a, K: Hash + Eq, V> {
+	// Rust drops the strong reference before Cleanup examines the weak count.
+	cell: Arc<Cell<V>>,
+	cleanup: Cleanup<'a, K, V>,
+}
+
+struct Cleanup<'a, K: Hash + Eq, V> {
+	shard: &'a Shard<K, V>,
+	key: Arc<K>,
+	cell: Weak<Cell<V>>,
+	finished: bool,
+}
+
+impl<K: Hash + Eq, V> Drop for Cleanup<'_, K, V> {
+	fn drop(&mut self) {
+		if !self.finished && self.cell.strong_count() == 0 {
+			unlink(self.shard, &*self.key, Some(&self.cell));
 		}
 	}
+}
 
+fn existing<K: Hash + Eq, V>(snap: &Map<K, V>, key: &K) -> Option<(Arc<K>, Arc<Cell<V>>)> {
+	let (stored, w) = snap.get_key_value(key)?;
+	Some((stored.clone(), w.upgrade()?))
+}
+
+fn join<K: Hash + Eq, V>(s: &Shard<K, V>, key: K) -> (Arc<K>, Arc<Cell<V>>) {
+	let mut snap = s.load();
+	if let Some(pair) = existing(&snap, &key) {
+		return pair;
+	}
+	let key = Arc::new(key);
+	let cell = Arc::new(OnceCell::new());
+	loop {
+		let next = snap.update(key.clone(), Arc::downgrade(&cell));
+		let observed = s.compare_and_swap(&*snap, Arc::new(next));
+		if Arc::ptr_eq(&snap, &observed) {
+			return (key, cell);
+		}
+		snap = observed;
+		if let Some(pair) = existing(&snap, &key) {
+			return pair;
+		}
+	}
+}
+
+impl<K: Hash + Eq, V> SingleFlight<K, V> {
 	/// Detaches the current flight for this key and reports whether one existed.
 	/// A subsequent call may run concurrently with the detached flight.
 	pub fn forget(&self, key: &K) -> bool {
-		self.update(|current| match current.extract(key) {
-			Some((_, next)) => (Some(next), true),
-			None => (None, false),
-		})
+		unlink(self.active.load().shard(key), key, None)
 	}
 
 	/// Runs one caller's initializer and shares its output with callers that
@@ -129,67 +207,29 @@ impl<K: Eq + Hash, V> SingleFlight<K, V> {
 		F: FnOnce() -> Fut,
 		Fut: Future<Output = V>,
 	{
-		let key = Arc::new(key);
-		let cell = self.update(|current| {
-			let mut next = current.clone();
-			let entry = next.entry(Arc::clone(&key)).or_insert_with(|| Entry {
-				cell: Arc::new(OnceCell::new()),
-				callers: 0,
-			});
-			entry.callers += 1;
-			let cell = Arc::clone(&entry.cell);
-			(Some(next), cell)
-		});
-		let registration = Registration {
-			group: self,
-			key,
+		let generation = self.active.load_full();
+		let shard = generation.shard(&key);
+		let (key, cell) = join(shard, key);
+		let weak = Arc::downgrade(&cell);
+		let mut caller = Join {
 			cell,
+			cleanup: Cleanup {
+				shard,
+				key,
+				cell: weak,
+				finished: false,
+			},
 		};
-		Arc::clone(
-			registration
-				.cell
-				.get_or_init(|| async { Arc::new(init().await) })
-				.await,
-		)
-	}
-}
-
-impl<K: Eq + Hash, V> Drop for Registration<'_, K, V> {
-	fn drop(&mut self) {
-		self.group.update(|current| {
-			let Some(entry) = current.get(&self.key) else {
-				return (None, ());
-			};
-			// Recheck identity on every CAS retry, including after forget or clear.
-			if !Arc::ptr_eq(&entry.cell, &self.cell) {
-				return (None, ());
-			}
-			let next = if entry.callers == 1 || self.cell.initialized() {
-				current.without(&self.key)
-			} else {
-				current.update(
-					Arc::clone(&self.key),
-					Entry {
-						cell: Arc::clone(&self.cell),
-						callers: entry.callers - 1,
-					},
-				)
-			};
-			(Some(next), ())
-		});
-	}
-}
-
-impl<K, V> Clone for SingleFlight<K, V> {
-	fn clone(&self) -> Self {
-		Self {
-			registry: Arc::clone(&self.registry),
-		}
-	}
-}
-
-impl<K, V> Default for SingleFlight<K, V> {
-	fn default() -> Self {
-		Self::new()
+		let result = caller
+			.cell
+			.get_or_init(|| async {
+				let v = Arc::new(init().await);
+				unlink(shard, &*caller.cleanup.key, Some(&caller.cleanup.cell));
+				v
+			})
+			.await
+			.clone();
+		caller.cleanup.finished = true;
+		result
 	}
 }
