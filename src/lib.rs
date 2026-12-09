@@ -163,51 +163,53 @@ impl<K: Hash + Eq, V> Drop for Caller<K, V> {
 	}
 }
 
-fn join<K: Hash + Eq, V>(
-	shard: &Arc<Shard<K, V>>,
-	key: impl Borrow<K> + Into<Arc<K>>,
-) -> Arc<Flight<K, V>> {
-	let mut snapshot = shard.load();
-	if let Some(active) = snapshot.get(key.borrow()).and_then(Weak::upgrade) {
-		return active;
-	}
-	let key = key.into();
-	let flight = Arc::new_cyclic(|identity| Flight {
-		key: Arc::clone(&key),
-		shard: Arc::clone(shard),
-		identity: identity.clone(),
-		result: OnceCell::new(),
-	});
-	loop {
-		let next = snapshot.update(Arc::clone(&key), flight.identity.clone());
-		let observed = shard.compare_and_swap(&*snapshot, Arc::new(next));
-		if Arc::ptr_eq(&snapshot, &observed) {
-			return flight;
-		}
-		snapshot = observed;
-		if let Some(active) = snapshot.get(&key).and_then(Weak::upgrade) {
-			return active;
-		}
-	}
-}
-
 impl<K: Hash + Eq, V> SingleFlight<K, V> {
-	fn register(&self, key: K) -> Arc<Flight<K, V>> {
-		let mut generation = self.active.load();
-		let mut flight = join(generation.shard(&key), key);
+	fn try_register(
+		&self,
+		key: impl Borrow<K> + Into<Arc<K>>,
+	) -> Result<Arc<Flight<K, V>>, Arc<K>> {
+		let generation = self.active.load();
+		let shard = generation.shard(key.borrow());
+		let mut snapshot = shard.load();
+		// Validate each snapshot before using it. Once we join or publish a flight,
+		// forget() may already have observed it, so it must stay in that generation.
+		let generation_changed = || !Arc::ptr_eq(&generation, &self.active.load());
+		if generation_changed() {
+			return Err(key.into());
+		}
+		if let Some(active) = snapshot.get(key.borrow()).and_then(Weak::upgrade) {
+			return Ok(active);
+		}
+		let key = key.into();
+		let flight = Arc::new_cyclic(|identity| Flight {
+			key: Arc::clone(&key),
+			shard: Arc::clone(shard),
+			identity: identity.clone(),
+			result: OnceCell::new(),
+		});
 		loop {
-			let current = self.active.load();
-			if Arc::ptr_eq(&current, &generation) {
-				return flight;
+			let next = snapshot.update(Arc::clone(&key), flight.identity.clone());
+			let observed = shard.compare_and_swap(&*snapshot, Arc::new(next));
+			if Arc::ptr_eq(&snapshot, &observed) {
+				return Ok(flight);
 			}
-			// clear() detached this provisional registration. Withdraw it just
-			// like a cancelled caller before trying the current generation.
-			let key = Arc::clone(&flight.key);
-			drop(Caller {
-				flight: Some(flight),
-			});
-			generation = current;
-			flight = join(generation.shard(key.as_ref()), key);
+			snapshot = observed;
+			if generation_changed() {
+				return Err(key);
+			}
+			if let Some(active) = snapshot.get(&key).and_then(Weak::upgrade) {
+				return Ok(active);
+			}
+		}
+	}
+
+	fn register(&self, key: K) -> Arc<Flight<K, V>> {
+		let mut attempt = self.try_register(key);
+		loop {
+			match attempt {
+				Ok(flight) => return flight,
+				Err(key) => attempt = self.try_register(key),
+			}
 		}
 	}
 

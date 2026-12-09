@@ -71,10 +71,19 @@ type PauseHook = Cell<Option<Box<dyn FnOnce()>>>;
 thread_local! {
 	static ON_HASH: PauseHook = const { Cell::new(None) };
 	static ON_KEY_COMPARE: PauseHook = const { Cell::new(None) };
+	static ON_KEY_DROP: PauseHook = const { Cell::new(None) };
 }
 
 #[derive(Eq)]
 struct Key;
+
+impl Drop for Key {
+	fn drop(&mut self) {
+		if let Some(pause) = ON_KEY_DROP.take() {
+			pause();
+		}
+	}
+}
 
 impl PartialEq for Key {
 	fn eq(&self, _: &Self) -> bool {
@@ -148,32 +157,57 @@ fn stalled_cleanup_rechecks_the_generation_after_a_concurrent_replacement() {
 
 #[test]
 fn registration_crossing_clear_joins_the_new_flight() {
-	let group = SingleFlight::new();
-	let (finish_old, old_result) = oneshot::channel();
-	let mut old = Box::pin(group.work(Key, || async { old_result.await.unwrap() }));
-	assert!(poll_once(old.as_mut()).is_pending());
-	let (finish_new, new_result) = oneshot::channel();
-	let mut replacement = Box::pin(group.work(Key, || async { new_result.await.unwrap() }));
-	let mut crossing = Box::pin(group.work(Key, || async { panic!("third initializer") }));
+	// Cross clear both before loading the shard and while reading a snapshot
+	// whose old flight will expire, forcing the insert CAS to retry.
+	for hook in [&ON_HASH, &ON_KEY_COMPARE] {
+		let group = SingleFlight::new();
+		let (finish_old, old_result) = oneshot::channel();
+		let mut old = Box::pin(group.work(Key, || async { old_result.await.unwrap() }));
+		assert!(poll_once(old.as_mut()).is_pending());
+		let (finish_new, new_result) = oneshot::channel();
+		let mut replacement = Box::pin(group.work(Key, || async { new_result.await.unwrap() }));
+		let mut crossing = Box::pin(group.work(Key, || async { panic!("third initializer") }));
 
+		pause_at(
+			hook,
+			|| assert!(poll_once(crossing.as_mut()).is_pending()),
+			|| {
+				group.clear();
+				assert!(poll_once(replacement.as_mut()).is_pending());
+				finish_old.send(1).unwrap();
+				assert_eq!(poll_once(old.as_mut()), Poll::Ready(Arc::new(1)));
+			},
+		);
+		finish_new.send(2).unwrap();
+		let Poll::Ready(result) = poll_once(replacement.as_mut()) else {
+			panic!("replacement did not complete")
+		};
+		let Poll::Ready(shared) = poll_once(crossing.as_mut()) else {
+			panic!("crossing caller did not complete")
+		};
+		assert!(Arc::ptr_eq(&result, &shared));
+		assert!(group.is_empty());
+	}
+}
+
+#[test]
+fn forget_then_clear_does_not_register_a_joined_caller_again() {
+	let group = SingleFlight::new();
+	let mut old = Box::pin(group.work(Key, pending::<()>));
+	assert!(poll_once(old.as_mut()).is_pending());
+	let mut incoming = Box::pin(group.work(Key, pending::<()>));
+
+	// A follower drops its redundant lookup key after acquiring the old flight.
 	pause_at(
-		&ON_HASH,
-		|| assert!(poll_once(crossing.as_mut()).is_pending()),
+		&ON_KEY_DROP,
+		|| assert!(poll_once(incoming.as_mut()).is_pending()),
 		|| {
+			drop(old);
+			assert!(group.forget(&Key));
 			group.clear();
-			assert!(poll_once(replacement.as_mut()).is_pending());
-			finish_old.send(1).unwrap();
-			assert_eq!(poll_once(old.as_mut()), Poll::Ready(Arc::new(1)));
 		},
 	);
-	finish_new.send(2).unwrap();
-	let Poll::Ready(result) = poll_once(replacement.as_mut()) else {
-		panic!("replacement did not complete")
-	};
-	let Poll::Ready(shared) = poll_once(crossing.as_mut()) else {
-		panic!("crossing caller did not complete")
-	};
-	assert!(Arc::ptr_eq(&result, &shared));
+	assert!(!group.forget(&Key), "the detached caller registered again");
 	assert!(group.is_empty());
 }
 
